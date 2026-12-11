@@ -11,9 +11,11 @@ SPEC ``store.py`` 契約と決定事項 8・9・10 に従う:
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -138,17 +140,21 @@ class SessionStore:
 
     def register(self, session_id: str, created_at: datetime) -> Session:
         """セッションを登録する。既存なら既存を返す（冪等）。"""
-        existing = self._sessions.get(session_id)
-        if existing is not None:
-            return existing
-        session = Session(
-            session_id=session_id,
-            state=State.RECORDED,
-            created_at=created_at,
-        )
-        self._sessions[session_id] = session
-        self.save()
-        return session
+        with self._locked():
+            # 他プロセスの登録・遷移を上書きしないよう、ロック下で
+            # ディスク側を正として取り込む
+            self._refresh_locked()
+            existing = self._sessions.get(session_id)
+            if existing is not None:
+                return existing
+            session = Session(
+                session_id=session_id,
+                state=State.RECORDED,
+                created_at=created_at,
+            )
+            self._sessions[session_id] = session
+            self._write_locked()
+            return session
 
     def get(self, session_id: str) -> Session:
         try:
@@ -168,6 +174,23 @@ class SessionStore:
         resume_state: State | str | None = None,
     ) -> Session:
         """遷移検証つきで状態を更新し、保存する。"""
+        with self._locked():
+            self._refresh_locked()
+            return self._transition_locked(
+                session_id,
+                dst,
+                error_kind=error_kind,
+                resume_state=resume_state,
+            )
+
+    def _transition_locked(
+        self,
+        session_id: str,
+        dst: State | str,
+        *,
+        error_kind: str | None = None,
+        resume_state: State | str | None = None,
+    ) -> Session:
         session = self.get(session_id)
         dst_state = coerce_state(dst)
         # needs_reprocess に既にいる状態で再度失敗を記録する場合は、
@@ -179,7 +202,7 @@ class SessionStore:
             update_needs_reprocess_info(
                 session, error_kind=error_kind, resume_state=resume_state
             )
-            self.save()
+            self._write_locked()
             return session
 
         assert_transition(session.state, dst_state)
@@ -202,13 +225,94 @@ class SessionStore:
         if dst_state is State.AWAITING_EDITING:
             session.processing_completed = True
 
-        self.save()
+        self._write_locked()
         return session
 
     # -- 永続化 -------------------------------------------------------
 
-    def save(self) -> None:
+    @contextmanager
+    def _locked(self):
+        """sessions.json への排他ロック（親ディレクトリへの flock）。
+
+        複数プロセスが同時に読み書きすると後勝ちで他方の登録が消えるため、
+        読み込み・マージ・書き込みをこのロックの下で行う。ロック用
+        ファイルを残さないよう、親ディレクトリ自体に flock する
+        （save の os.replace で sessions.json の inode が変わるため、
+        ファイル自体への flock は使えない）。
+        """
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        dir_fd = os.open(self.path.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(dir_fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(dir_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(dir_fd)
+
+    def _read_disk_sessions(self) -> dict[str, Session]:
+        if not self.path.exists():
+            return {}
+        text = self.path.read_text(encoding="utf-8").strip()
+        if not text:
+            return {}
+        payload = json.loads(text)
+        if isinstance(payload, dict):
+            items = payload.get("sessions", [])
+        elif isinstance(payload, list):
+            items = payload
+        else:
+            items = []
+        sessions: dict[str, Session] = {}
+        for item in items:
+            session = Session.from_dict(item)
+            sessions[session.session_id] = session
+        return sessions
+
+    def _refresh_locked(self) -> None:
+        """ディスク側を正として取り込む（ロック下で呼ぶ）。
+
+        ただし publish / guards が遷移前にメモリ上のセッションへ直接
+        記録する日時（note_published_at 等）は、ディスク側が未記録なら
+        メモリ側の値を残す。状態そのものはディスク側を正とする。
+        呼び出し側が保持する Session オブジェクトの同一性は保つ
+        （フィールドをその場で書き換える）。
+        """
+        for session_id, disk_session in self._read_disk_sessions().items():
+            memory_session = self._sessions.get(session_id)
+            if memory_session is None:
+                self._sessions[session_id] = disk_session
+                continue
+            for field_name in (
+                "draft_saved_at",
+                "final_saved_at",
+                "note_published_at",
+                "vm_copy_deleted_at",
+                "mac_copy_deleted_at",
+            ):
+                if getattr(disk_session, field_name) is None:
+                    setattr(
+                        disk_session,
+                        field_name,
+                        getattr(memory_session, field_name),
+                    )
+            disk_session.processing_completed = (
+                disk_session.processing_completed or memory_session.processing_completed
+            )
+            memory_session.__dict__.update(disk_session.__dict__)
+
+    def save(self) -> None:
+        with self._locked():
+            # ロック下でディスク側を読み直し、他プロセスが登録した
+            # セッションを消さないようマージする（同一 ID はメモリ側優先。
+            # 削除 API は無いため、ディスク側にだけある行は保持してよい）
+            merged = self._read_disk_sessions()
+            merged.update(self._sessions)
+            self._sessions = merged
+            self._write_locked()
+
+    def _write_locked(self) -> None:
         payload = {
             "sessions": [session.to_dict() for session in self._sessions.values()]
         }
@@ -228,21 +332,5 @@ class SessionStore:
             raise
 
     def load(self) -> None:
-        if not self.path.exists():
-            self._sessions = {}
-            return
-        text = self.path.read_text(encoding="utf-8").strip()
-        if not text:
-            self._sessions = {}
-            return
-        payload = json.loads(text)
-        if isinstance(payload, dict):
-            items = payload.get("sessions", [])
-        elif isinstance(payload, list):
-            items = payload
-        else:
-            items = []
-        self._sessions = {}
-        for item in items:
-            session = Session.from_dict(item)
-            self._sessions[session.session_id] = session
+        with self._locked():
+            self._sessions = self._read_disk_sessions()
